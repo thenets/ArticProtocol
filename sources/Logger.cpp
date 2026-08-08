@@ -2,7 +2,19 @@
 #include <stdarg.h>
 #include <string.h>
 #include <stdio.h>
+#include <errno.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include "3ds.h"
+
+// The Artic server occupies SERVER_PORT (main) through SERVER_PORT+4 (the four
+// workers). Sit well clear of that range.
+#ifndef LOG_PORT
+#define LOG_PORT (SERVER_PORT + 10)
+#endif
 
 Logger::Logger() {}
 
@@ -19,6 +31,13 @@ void Logger::End() {
     run = false;
     LightEvent_Signal(&event);
     threadJoin(thread, U64_MAX);
+
+    // Only safe after the join: these fds belong to the logger thread.
+    NetClose();
+    if (net_listen_fd >= 0) {
+        close(net_listen_fd);
+        net_listen_fd = -1;
+    }
 }
 
 Logger::~Logger() {
@@ -113,14 +132,84 @@ void Logger::Traffic(const char* fmt, ...) {
     LightEvent_Signal(&event);
 }
 
+static bool logSetNonBlock(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) return false;
+    return fcntl(fd, F_SETFL, flags | O_NONBLOCK) >= 0;
+}
+
+// Bind lazily and accept without ever blocking. Called from the logger thread
+// only. Until socInit() has run, socket() simply fails and we retry next time.
+void Logger::NetPoll() {
+    if (!net_enable) return;
+
+    if (net_listen_fd < 0) {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) return;
+        if (!logSetNonBlock(fd)) { close(fd); return; }
+
+        struct sockaddr_in addr = {0};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        addr.sin_port = htons(LOG_PORT);
+        if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) { close(fd); return; }
+        if (listen(fd, 1) < 0) { close(fd); return; }
+        net_listen_fd = fd;
+    }
+
+    if (net_client_fd < 0) {
+        // Unlike the Artic workers, which accept exactly once, this keeps
+        // accepting so a client can disconnect and reattach freely.
+        int fd = accept(net_listen_fd, NULL, NULL);
+        if (fd < 0) return;                 // EWOULDBLOCK: nobody attached
+        if (!logSetNonBlock(fd)) { close(fd); return; }
+        net_client_fd = fd;
+        net_dropped = 0;
+    }
+}
+
+void Logger::NetClose() {
+    if (net_client_fd >= 0) {
+        close(net_client_fd);
+        net_client_fd = -1;
+    }
+}
+
+void Logger::NetEmit(const char* prefix, const char* line) {
+    if (net_client_fd < 0) return;
+
+    char buf[320];
+    int n = snprintf(buf, sizeof(buf), "%s%s\n", prefix, line);
+    if (n <= 0) return;
+    if (n > (int)sizeof(buf) - 1) n = (int)sizeof(buf) - 1;
+
+    int off = 0;
+    while (off < n) {
+        int w = send(net_client_fd, buf + off, n - off, 0);
+        if (w > 0) { off += w; continue; }
+        if (w < 0 && (errno == EWOULDBLOCK || errno == EAGAIN)) {
+            // Reader is not keeping up. Drop the line. Blocking here would
+            // stall the logger thread and, through it, the whole plugin.
+            net_dropped++;
+            return;
+        }
+        NetClose();                          // peer went away
+        return;
+    }
+}
+
 void Logger::Handler() {
     bool currentIsTop = true;
     int back;
     while (true) {
-        LightEvent_Wait(&event);
+        // Timed rather than indefinite: NetPoll() has to run to accept a
+        // client, and a plain Wait() would only wake on log traffic, so
+        // attaching to an idle plugin would hang until something was logged.
+        LightEvent_WaitTimeout(&event, 250000000LL); // 250 ms
         if (!run) {
             break;
         }
+        NetPoll();
         while (run) {
             PendingLog log;
             {
@@ -145,28 +234,34 @@ void Logger::Handler() {
                 bottomScreenConsole.cursorY = 0;
                 printf("%s\n", log.string.c_str());
                 bottomScreenConsole.cursorY = back;
+                NetEmit("[R] ", log.string.c_str());
                 break;
             case PendingLog::Type::DEBUG:
                 printf("[D] %s\n", log.string.c_str());
+                NetEmit("[D] ", log.string.c_str());
                 break;
             case PendingLog::Type::INFO:
                 printf("[I] %s\n", log.string.c_str());
+                NetEmit("[I] ", log.string.c_str());
                 break;
             case PendingLog::Type::WARNING:
                 topScreenConsole.fg = 19;
                 printf("[W] %s\n", log.string.c_str());
                 topScreenConsole.fg = 0;
+                NetEmit("[W] ", log.string.c_str());
                 break;
             case PendingLog::Type::ERROR:
                 topScreenConsole.fg = 17;
                 printf("[E] %s\n", log.string.c_str());
                 topScreenConsole.fg = 0;
+                NetEmit("[E] ", log.string.c_str());
                 break;
             case PendingLog::Type::TRAFFIC:
                 back = bottomScreenConsole.cursorY;
                 bottomScreenConsole.cursorY = 25;
                 printf(log.string.c_str());
                 bottomScreenConsole.cursorY = back;
+                NetEmit("[T] ", log.string.c_str());
                 break;
             default:
                 break;
